@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Concrete Blueprint Takeoff &amp; Estimator</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#111827; color:#f3f4f6; font:16px system-ui,sans-serif }
+header,nav,aside { padding:14px; background:#1f2937 }
+h1 { margin:0; font-size:1.25rem; color:#38bdf8 }
+p { color:#fbbf24; margin:6px 0 }
+nav { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+button,input { font:inherit; border-radius:6px; padding:8px; border:1px solid #536070 }
+button { background:#374151; color:white; cursor:pointer }
+button:disabled { opacity:.48 }
+button[aria-pressed="true"] { background:#047857 }
+main { display:grid; grid-template-columns:minmax(0,1fr) 310px; gap:12px; padding:12px }
+section { background:#030712; display:grid; place-items:center; min-width:0; min-height:170px }
+canvas { width:auto; height:auto; max-width:100%; max-height:78vh; touch-action:manipulation; cursor:crosshair }
+aside { border-radius:8px }
+aside label { display:block; margin-bottom:10px }
+aside input { width:100%; background:#111827; color:white }
+dl { background:#111827; padding:12px }
+dl div { display:flex; justify-content:space-between; gap:8px; margin:6px 0 }
+dd { margin:0; color:#38bdf8; font-weight:700 }
+@media(max-width:850px) { main { grid-template-columns:minmax(0,1fr) } }
+</style>
+</head>
+<body>
+<header><h1>Concrete Blueprint Takeoff</h1><p id="status" role="status">Choose a flat plan image or screenshot.</p></header>
+<nav aria-label="Takeoff tools">
+<label>Upload blueprint <input id="file" type="file" accept="image/*"></label>
+<button id="scale">Set scale</button><button id="trace">Trace area</button>
+<button id="undo">Undo point</button><button id="clear">Clear trace and scale</button>
+</nav>
+<main>
+<section aria-label="Blueprint"><canvas id="plan" width="800" height="400" aria-label="Blueprint tracing surface"></canvas></section>
+<aside>
+<label>Known distance (ft)<input id="feet" type="number" min="0" step="any" value="20"></label>
+<label>Slab thickness (in)<input id="depth" type="number" min="0" step="any" value="4"></label>
+<label>Waste (%)<input id="waste" type="number" min="0" step="any" value="10"></label>
+<label>Labor (man-hours per yd³ ordered)<input id="labor" type="number" min="0" step="any" value="1.5"></label>
+<label>Concrete price ($/yd³)<input id="price" type="number" min="0" step="any" value="165"></label>
+<dl>
+<div><dt>Scale</dt><dd id="ratio">—</dd></div>
+<div><dt>Area</dt><dd id="area">—</dd></div>
+<div><dt>Perimeter</dt><dd id="perimeter">—</dd></div>
+<div><dt>Concrete with waste</dt><dd id="yards">—</dd></div>
+<div><dt>Est. man-hours</dt><dd id="hours">—</dd></div>
+<div><dt>Concrete cost</dt><dd id="cost">—</dd></div>
+</dl></aside></main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const canvas = el('plan');
+const ctx = canvas.getContext('2d');
+const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
+const currency = new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'});
+let image = null, sequence = 0, mode = 'scale', loading = false, error = '';
+let reference = [], corners = [];
+function drawPath(points,color,close) {
+  if (!points.length) return;
+  const unit = canvas.width / Math.max(1,canvas.getBoundingClientRect().width);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2 * unit;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x,points[0].y);
+  for (const p of points.slice(1)) ctx.lineTo(p.x,p.y);
+  if (close && points.length >= 3) {
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(56,189,248,.25)';
+    ctx.fill();
+  }
+  ctx.stroke();
+  ctx.fillStyle = color;
+  for (const p of points) {
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,4*unit,0,2*Math.PI);
+    ctx.fill();
+  }
+}
+function refresh() {
+  const feet = el('feet').valueAsNumber;
+  const ratio = reference.length === 2 && feet > 0 ? distance(...reference)/feet : 0;
+  if (!ratio) mode = 'scale';
+  el('scale').disabled = !image;
+  el('trace').disabled = !ratio;
+  el('undo').disabled = !(corners.length && mode === 'trace' || reference.length);
+  el('clear').disabled = !reference.length && !corners.length;
+  el('scale').setAttribute('aria-pressed',String(mode === 'scale' && !!image));
+  el('trace').setAttribute('aria-pressed',String(mode === 'trace'));
+  el('ratio').textContent = ratio ? ratio.toFixed(2)+' px/ft' : '—';
+  for (const id of ['area','perimeter','yards','hours','cost']) el(id).textContent = '—';
+  let hint = 'Choose a flat plan image or screenshot.';
+  if (image) {
+    hint = mode === 'trace' ? 'Tap each slab corner in order. The outline closes automatically.' :
+      'Enter a known distance and tap '+(reference.length === 1 ? 'its other endpoint.' : 'its two endpoints.');
+    if (!(feet > 0)) hint = 'Enter a known distance greater than zero.';
+  }
+  if (ratio && corners.length >= 3) {
+    let twiceArea = 0, perimeter = 0;
+    corners.forEach((a,i) => {
+      const b = corners[(i+1)%corners.length];
+      twiceArea += a.x*b.y-b.x*a.y;
+      perimeter += distance(a,b);
+    });
+    const area = Math.abs(twiceArea)/(2*ratio*ratio);
+    el('area').textContent = area.toFixed(1)+' ft²';
+    el('perimeter').textContent = (perimeter/ratio).toFixed(1)+' ft';
+    const [depth,waste,labor,price] = ['depth','waste','labor','price'].map(id=>el(id).valueAsNumber);
+    if (depth > 0 && waste >= 0) {
+      const yards = area*depth/324*(1+waste/100);
+      el('yards').textContent = yards.toFixed(2)+' yd³';
+      if (labor >= 0) el('hours').textContent = (yards*labor).toFixed(1)+' hrs';
+      if (price >= 0) el('cost').textContent = currency.format(yards*price);
+    } else hint = 'Enter a positive thickness and a waste percentage of zero or more.';
+  }
+  el('status').textContent = error || (loading ? 'Opening image…' : hint);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (image) ctx.drawImage(image,0,0,canvas.width,canvas.height);
+  drawPath(reference,'#fbbf24',false);
+  drawPath(corners,'#38bdf8',true);
+}
+el('file').onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  event.target.value = '';
+  const request = ++sequence;
+  const url = URL.createObjectURL(file);
+  image = null; reference = []; corners = []; error = ''; loading = true;
+  refresh();
+  try {
+    const next = new Image();
+    next.src = url;
+    await next.decode();
+    if (request !== sequence) return;
+    const shrink = Math.min(1,4096/Math.max(next.width,next.height));
+    canvas.width = Math.max(1,Math.round(next.width*shrink));
+    canvas.height = Math.max(1,Math.round(next.height*shrink));
+    image = next;
+  } catch {
+    if (request === sequence) error = 'Could not open this image. Try a JPEG, PNG, or screenshot.';
+  } finally {
+    URL.revokeObjectURL(url);
+    if (request === sequence) { loading = false; refresh(); }
+  }
+};
+el('scale').onclick = () => { reference = []; mode = 'scale'; refresh(); };
+el('trace').onclick = () => { mode = 'trace'; refresh(); };
+el('undo').onclick = () => {
+  if (mode === 'trace' && corners.length) corners.pop();
+  else { mode = 'scale'; reference.pop(); }
+  refresh();
+};
+el('clear').onclick = () => { reference = []; corners = []; refresh(); };
+canvas.onclick = event => {
+  if (!image) return;
+  const rect = canvas.getBoundingClientRect();
+  const point = {x:(event.clientX-rect.left)*canvas.width/rect.width,
+                 y:(event.clientY-rect.top)*canvas.height/rect.height};
+  if (mode === 'scale') {
+    if (!(el('feet').valueAsNumber > 0)) { el('feet').focus(); return; }
+    if (reference.length === 2) reference = [];
+    if (reference.length && distance(reference[0],point) < 1) return;
+    reference.push(point);
+    if (reference.length === 2) mode = 'trace';
+  } else corners.push(point);
+  refresh();
+};
+document.querySelectorAll('input[type=number]').forEach(input=>input.oninput=()=>{
+  if (input.id === 'feet' && reference.length === 2 && input.valueAsNumber > 0) mode = 'trace';
+  refresh();
+});
+window.addEventListener('resize',refresh);
+refresh();
+</script></body></html>
